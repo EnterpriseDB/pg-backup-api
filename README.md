@@ -69,9 +69,11 @@ errorlog = "/var/log/barman/barman-api-error.log"
 
 timeout = 60                    # seconds
 
-bind = "localhost:7480"         # By default the service binds on localhost only
-                                # If you need to change it and listen to in all interfaces,
-                                # you could set "bind 0.0.0.0:7480"
+bind = "localhost:7480"         # By default the service binds on localhost only.
+                                # WARNING: the API has no built-in authentication.
+                                # Do not bind it to 0.0.0.0 or to any non-local
+                                # address unless a reverse proxy enforcing mTLS sits
+                                # in front of it. See the `Security` section.
 ```
 
 2. Create the systemd unit at `/etc/systemd/system/pg-backup-api.service` with
@@ -129,6 +131,78 @@ pg-backup-api status
 ```
 
 The command returns `"OK"` if the app is up and running.
+
+**Note:** `pg-backup-api status` only probes the TCP address `127.0.0.1`. If you
+have configured the service to listen on a Unix domain socket (see the `Security`
+section), the command will report the app as unavailable. Query the socket
+directly instead:
+
+```bash
+curl --unix-socket /run/pg-backup-api/pg-backup-api.sock http://localhost/status
+```
+
+## Security
+
+`pg-backup-api` has no built-in authentication or authorization. Anyone who can
+reach the API can trigger Barman operations, such as recovery and configuration
+changes, so access to it must be restricted at the network or operating system
+level.
+
+* **Keep the default binding.** By default the API only listens on `localhost`,
+  which prevents remote access. Do not bind it to `0.0.0.0` or to any other
+  non-local address without a reverse proxy in front of it.
+* **Expose it remotely through a reverse proxy with mTLS.** The proxy handles TLS
+  termination and client certificate authentication, and forwards traffic to the
+  API. Any proxy that supports client certificate authentication works, such as
+  Apache HTTP Server or nginx. The
+  [Securing Postgres backup API](https://www.enterprisedb.com/docs/supported-open-source/barman/pg-backup-api/02-securing-pg-backup-api/)
+  guide has a step-by-step example using Apache HTTP Server.
+* **Optionally restrict local access.** A TCP listener on `localhost` can be
+  reached by any local user of the host. To keep the same privilege boundary as
+  the Barman CLI, you can make the service listen on a Unix domain socket that
+  only the `barman` user (and `root`) can access, as described below.
+
+### Restricting local access with a Unix socket
+
+Access to a Unix domain socket is controlled by the permissions of the socket
+file, so the operating system prevents other local users from reaching the API.
+This is only available when running through `gunicorn` (see the `Service`
+section). The steps below edit the gunicorn configuration file and the systemd
+unit described there. If you installed `pg-backup-api` from a package, those files
+are already in place. If you installed from source, they are the ones you created
+in the `Service` section.
+
+1. In `/etc/pg-backup-api-config.py`, replace the `bind` setting and restrict the
+   permissions of the socket file:
+
+```ini
+bind = "unix:/run/pg-backup-api/pg-backup-api.sock"
+umask = 0o177                   # The socket is created with mode 0600
+```
+
+2. In the systemd unit, ask systemd to create the directory of the socket,
+   writable only by the `barman` user:
+
+```ini
+[Service]
+RuntimeDirectory=pg-backup-api
+RuntimeDirectoryMode=0700
+```
+
+3. Reload systemd and restart the service:
+
+```bash
+systemctl daemon-reload
+systemctl restart pg-backup-api
+```
+
+**Note:** clients must now connect through the socket, for example with
+`curl --unix-socket`. If you also use a reverse proxy, the user the proxy runs as
+needs access to the socket: use `umask = 0o117` (mode `0660`) and add that user
+to the `barman` group, and make the proxy forward to the socket (for nginx,
+`proxy_pass http://unix:/run/pg-backup-api/pg-backup-api.sock:/;`). The
+[securing guide](https://www.enterprisedb.com/docs/supported-open-source/barman/pg-backup-api/02-securing-pg-backup-api/)
+shows the Apache HTTP Server equivalent.
 
 ## Testing
 
